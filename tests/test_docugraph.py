@@ -1,4 +1,4 @@
-"""DocuGraph test suite. Phase 1: chunker."""
+"""DocuGraph test suite. Phase 1: chunker. Phase 2: retriever."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from docugraph.chunker import (
     iter_files,
     read_lines,
 )
+from docugraph.retriever import DocuGraphIndex, fts_query, rrf_fuse, tokenize
 
 MARKDOWN = """\
 Intro paragraph before any heading.
@@ -236,3 +237,169 @@ def test_comment_only_module_blocks_are_skipped():
     assert [(c.title, c.start_line, c.end_line) for c in chunks] == [
         ("m (module)", 1, 3), ("f", 5, 6),  # mixed block kept; trailing comments dropped
     ]
+
+
+# =========================================================================== #
+# Phase 2: hybrid retriever
+# =========================================================================== #
+@pytest.fixture
+def corpus(tmp_path: Path) -> Path:
+    (tmp_path / "install.md").write_text(
+        "# Install\n\nRun pip install to set up the package on Windows.\n\n"
+        "## Troubleshooting\n\nIf the install fails, upgrade pip first.\n")
+    (tmp_path / "rollout.md").write_text(
+        "# Rollouts\n\nFeature flags use deterministic percentage bucketing.\n"
+        "Users are hashed with SHA-256 so rollouts stay consistent.\n")
+    (tmp_path / "notes.txt").write_text(
+        "Meeting notes about the quarterly budget.\n\nAction item: renew the licence.\n")
+    (tmp_path / "pricing.py").write_text(
+        "def compute_discount(price, rate):\n    \"\"\"Apply a percentage discount.\"\"\"\n"
+        "    return price * (1 - rate)\n")
+    return tmp_path
+
+
+@pytest.fixture
+def index(corpus: Path):
+    idx = DocuGraphIndex()
+    idx.index_directory(corpus)
+    yield idx
+    idx.close()
+
+
+# ------------------------------ analysis helpers -------------------------------
+def test_tokenize_splits_identifiers_and_drops_stop_words():
+    assert tokenize("computeDiscount_rate and the SHA256 hash") == [
+        "compute", "discount", "rate", "sha256", "hash"]
+    assert fts_query("how do I install?") == '"install"'
+    assert fts_query("the of and") is None
+    assert fts_query('weird "quote" OR AND (') == '"weird" OR "quote"'
+
+
+def test_rrf_fuse_rewards_agreement_between_rankers():
+    fused = dict(rrf_fuse([[1, 2, 3], [3, 1, 4]]))
+    assert fused[1] == pytest.approx(1 / 61 + 1 / 62)
+    assert fused[4] == pytest.approx(1 / 63)
+    order = [i for i, _ in rrf_fuse([[1, 2, 3], [3, 1, 4]])]
+    assert order[:2] == [1, 3]  # both lists contain 1 and 3 -> they beat 2 and 4
+    assert rrf_fuse([]) == [] and rrf_fuse([[], []]) == []
+
+
+# ------------------------------ incremental indexing ---------------------------
+def test_first_index_adds_everything(corpus: Path):
+    idx = DocuGraphIndex()
+    r = idx.index_directory(corpus)
+    assert (r.files_added, r.files_updated, r.files_unchanged, r.files_removed) == (4, 0, 0, 0)
+    assert r.chunks_added > 0 and r.chunks_removed == 0
+    assert idx.stats()["files"] == 4
+
+
+def test_reindex_unchanged_corpus_is_a_noop(corpus: Path):
+    idx = DocuGraphIndex()
+    first = idx.index_directory(corpus)
+    again = idx.index_directory(corpus)
+    assert again.files_unchanged == 4
+    assert (again.files_added, again.files_updated, again.files_removed) == (0, 0, 0)
+    assert (again.chunks_added, again.chunks_removed) == (0, 0)
+    assert again.chunks_kept == first.chunks_added
+
+
+def test_editing_one_section_only_replaces_that_chunk(corpus: Path):
+    idx = DocuGraphIndex()
+    first = idx.index_directory(corpus)
+    f = corpus / "install.md"
+    f.write_text(f.read_text().replace("upgrade pip first", "reinstall Python first"))
+    r = idx.index_directory(corpus)
+    assert (r.files_updated, r.files_unchanged) == (1, 3)
+    assert (r.chunks_added, r.chunks_removed) == (1, 1)  # only "Troubleshooting"
+    assert r.chunks_kept == first.chunks_added - 1
+    assert idx.search("reinstall Python")[0].chunk.path == "install.md"
+    assert not any("upgrade pip" in h.chunk.text for h in idx.search("upgrade pip"))
+
+
+def test_new_and_deleted_files_are_picked_up(corpus: Path):
+    idx = DocuGraphIndex()
+    idx.index_directory(corpus)
+    (corpus / "extra.md").write_text("# Extra\n\nThe zeppelin schedule is posted weekly.\n")
+    (corpus / "notes.txt").unlink()
+
+    r = idx.index_directory(corpus)
+    assert (r.files_added, r.files_removed, r.chunks_removed) == (1, 1, 1)
+    assert idx.search("zeppelin")[0].chunk.path == "extra.md"
+    assert idx.search("quarterly budget licence") == []  # deleted file is gone from both rankers
+    assert idx.stats()["files"] == 4
+
+
+def test_index_persists_to_disk_and_skips_unchanged_files(corpus: Path, tmp_path: Path):
+    db = tmp_path / "idx" / "docugraph.db"
+    db.parent.mkdir()
+    a = DocuGraphIndex(db)
+    a.index_directory(corpus)
+    a.close()
+    b = DocuGraphIndex(db)
+    assert b.index_directory(corpus).files_unchanged == 4
+    assert b.search("percentage bucketing")[0].chunk.path == "rollout.md"
+    b.close()
+
+
+# --------------------------------- hybrid ranking ------------------------------
+def test_hybrid_search_finds_the_right_document(index):
+    top = index.search("deterministic rollout bucketing with SHA-256")[0]
+    assert top.chunk.path == "rollout.md"
+    assert top.bm25_rank == 1 and top.tfidf_rank == 1
+    assert top.score == pytest.approx(2 / 61)  # first in both rankers
+
+
+def test_bm25_stemming_matches_word_variants(index):
+    # "installing" stems to "instal" in FTS5, so BM25 finds "install".
+    hits = index.bm25_search("installing")
+    assert hits and index.get_chunks([hits[0][0]])[hits[0][0]].path == "install.md"
+    # The TF-IDF side has no stemming, so it alone returns nothing for this query.
+    assert index.tfidf_search("installing") == []
+
+
+def test_hybrid_combines_signals_neither_ranker_has_alone(index):
+    hits = index.search("installing pip troubleshooting")
+    assert hits[0].chunk.path == "install.md"
+    assert hits[0].bm25_rank is not None and hits[0].tfidf_rank is not None
+    assert len({h.chunk.citation for h in hits}) == len(hits)  # no duplicates
+
+
+def test_identifier_aware_search_finds_python_functions(index):
+    top = index.search("compute discount")[0]
+    assert top.chunk.title == "compute_discount"
+    assert top.chunk.citation == "pricing.py:1-3"
+
+
+def test_scores_are_ordered_and_top_k_is_respected(index):
+    hits = index.search("pip install package percentage", top_k=3)
+    assert len(hits) <= 3
+    assert [h.score for h in hits] == sorted((h.score for h in hits), reverse=True)
+
+
+def test_no_match_and_empty_index_return_nothing(index):
+    assert index.search("xyzzy plugh") == []
+    assert index.search("") == []
+    assert index.search("the of and") == []
+    empty = DocuGraphIndex()
+    assert empty.search("anything") == []
+    assert empty.stats()["chunks"] == 0
+
+
+def test_special_characters_in_queries_do_not_break_fts(index):
+    for q in ['"unbalanced', "install AND OR NOT", "a*b:c(d)", "SELECT * FROM chunks; --", "'"]:
+        index.search(q)  # must not raise
+
+
+def test_stats_summarise_the_index(index):
+    s = index.stats()
+    assert s["files"] == 4 and s["chunks"] >= 5
+    assert sum(s["by_extension"].values()) == s["chunks"]
+    assert set(s["by_extension"]) == {"md", "txt", "py"}
+    assert s["vocabulary"] > 10 and s["avg_chunk_lines"] > 0
+    assert sum(s["by_kind"].values()) == s["chunks"]
+
+
+def test_search_hits_cite_exact_lines_of_the_source_file(index, corpus: Path):
+    hit = index.search("upgrade pip first")[0]
+    lines = (corpus / hit.chunk.path).read_text().splitlines()
+    assert hit.chunk.text == "\n".join(lines[hit.chunk.start_line - 1:hit.chunk.end_line])
