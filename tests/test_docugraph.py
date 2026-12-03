@@ -1,10 +1,12 @@
-"""DocuGraph test suite. Phase 1: chunker. Phase 2: retriever."""
+"""DocuGraph test suite. Phase 1: chunker. Phase 2: retriever. Phase 3: synthesizer + API."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
+import pytest_asyncio
 
 from docugraph.chunker import (
     Chunk,
@@ -15,7 +17,9 @@ from docugraph.chunker import (
     iter_files,
     read_lines,
 )
+from docugraph.main import create_app
 from docugraph.retriever import DocuGraphIndex, fts_query, rrf_fuse, tokenize
+from docugraph.synthesizer import Citation, split_units, synthesize, verify_citation
 
 MARKDOWN = """\
 Intro paragraph before any heading.
@@ -316,7 +320,7 @@ def test_editing_one_section_only_replaces_that_chunk(corpus: Path):
     assert not any("upgrade pip" in h.chunk.text for h in idx.search("upgrade pip"))
 
 
-def test_new_and_deleted_files_are_picked_up(corpus: Path):
+def test_new_and_deleted_files_are_picked_up(corpus: Path)6:
     idx = DocuGraphIndex()
     idx.index_directory(corpus)
     (corpus / "extra.md").write_text("# Extra\n\nThe zeppelin schedule is posted weekly.\n")
@@ -403,3 +407,263 @@ def test_search_hits_cite_exact_lines_of_the_source_file(index, corpus: Path):
     hit = index.search("upgrade pip first")[0]
     lines = (corpus / hit.chunk.path).read_text().splitlines()
     assert hit.chunk.text == "\n".join(lines[hit.chunk.start_line - 1:hit.chunk.end_line])
+
+
+# =========================================================================== #
+# Phase 3: extractive synthesizer and REST API
+# =========================================================================== #
+GUIDE_MD = """\
+# Guide
+
+DocuGraph indexes markdown files. It splits them by heading.
+
+## Installation
+
+Run pip install -e . to install the package. The install
+step needs Python 3.11 or newer.
+
+## Usage
+
+Call the query endpoint with a question. The answer cites exact
+line ranges.
+"""
+
+ROLLOUT_MD = """\
+# Rollouts
+
+Feature flags use deterministic percentage bucketing.
+Users are hashed with SHA-256 so rollouts stay consistent.
+"""
+
+
+@pytest.fixture
+def docs(tmp_path: Path) -> Path:
+    root = tmp_path / "docs"
+    root.mkdir()
+    (root / "guide.md").write_text(GUIDE_MD)
+    (root / "rollout.md").write_text(ROLLOUT_MD)
+    return root
+
+
+@pytest.fixture
+def docs_index(docs: Path):
+    idx = DocuGraphIndex()
+    idx.index_directory(docs)
+    yield idx
+    idx.close()
+
+
+def ask(idx: DocuGraphIndex, q: str, **kw):
+    return synthesize(q, idx.search(q, 5), idf=idx.idf, root=Path(idx.root), **kw)
+
+
+# ------------------------------ sentence splitting -----------------------------
+def test_split_units_tracks_exact_lines_across_wrapped_sentences():
+    text = "Run it now. The install\nstep needs Python.\n\n- a bullet point here\n# Heading"
+    units = split_units(text, first_line=10, kind="markdown_section")
+    assert [(u.text, u.start_line, u.end_line) for u in units] == [
+        ("Run it now.", 10, 10),
+        ("The install step needs Python.", 10, 11),  # sentence spans two lines
+        ("- a bullet point here", 13, 13),
+    ]
+
+
+def test_split_units_treats_code_fences_and_python_line_by_line():
+    md = split_units("Intro sentence here.\n```bash\npip install docugraph\n```", 1, "markdown_section")
+    assert [(u.text, u.start_line) for u in md] == [
+        ("Intro sentence here.", 1), ("pip install docugraph", 3)]
+    py = split_units("def f(x):\n    return x * 2\n", 5, "python_function")
+    assert [(u.text, u.start_line) for u in py] == [("def f(x):", 5), ("return x * 2", 6)]
+
+
+# ------------------------------ extractive answers -----------------------------
+def test_answer_cites_exact_line_range_of_the_supporting_sentence(docs_index, docs: Path):
+    a = ask(docs_index, "what Python version does the install need")
+    ev = a.evidence[0]
+    assert ev.text == "The install step needs Python 3.11 or newer."
+    assert ev.citation.ref == "guide.md:7-8"  # the sentence wraps across lines 7-8
+    assert ev.citation.verified is True
+    lines = GUIDE_MD.splitlines()
+    window = " ".join(lines[ev.citation.start_line - 1:ev.citation.end_line])
+    assert ev.text in " ".join(window.split())
+    assert a.answer == ev.text
+
+
+def test_every_evidence_sentence_is_an_exact_quote_of_its_cited_lines(docs_index, docs: Path):
+    for q in ["query endpoint question", "rollouts consistent SHA-256", "install package pip"]:
+        for ev in ask(docs_index, q).evidence:
+            src = (docs / ev.citation.path).read_text().splitlines()
+            window = " ".join(" ".join(src[ev.citation.start_line - 1:ev.citation.end_line]).split())
+            assert ev.text in window, ev.citation.ref
+
+
+def test_multiple_sentences_cover_different_parts_of_the_question(docs_index):
+    a = ask(docs_index, "how are rollouts hashed with SHA-256 and deterministic bucketing")
+    refs = [e.citation.ref for e in a.evidence]
+    assert refs == ["rollout.md:3-3", "rollout.md:4-4"]
+    assert a.coverage == 1.0 and a.missing_terms == []
+    assert a.confidence_label == "high"
+
+
+def test_max_sentences_limits_evidence(docs_index):
+    a = ask(docs_index, "rollouts hashed SHA-256 deterministic bucketing", max_sentences=1)
+    assert len(a.evidence) == 1
+
+
+def test_confidence_reflects_coverage_and_reports_missing_terms(docs_index):
+    full = ask(docs_index, "install Python")
+    partial = ask(docs_index, "install Python quantum")
+    assert full.confidence > partial.confidence
+    assert "quantum" in partial.missing_terms and partial.coverage < 1.0
+    assert full.confidence_label == "high"
+
+
+def test_unanswerable_question_returns_no_answer(docs_index):
+    for q in ["xyzzy plugh", "", "the of and"]:
+        a = ask(docs_index, q)
+        assert a.answer is None and a.evidence == []
+        assert (a.confidence, a.confidence_label) == (0.0, "none")
+
+
+def test_stale_index_is_detected_by_citation_verification(docs_index, docs: Path):
+    fresh = ask(docs_index, "what Python version does the install need")
+    assert fresh.evidence[0].citation.verified is True
+
+    # Edit the file WITHOUT re-indexing: the cited lines no longer contain the quote.
+    guide = docs / "guide.md"
+    guide.write_text("# Guide\n\nNew intro line.\nAnother new line.\n" + GUIDE_MD.split("\n", 2)[2])
+    stale = ask(docs_index, "what Python version does the install need")
+    assert stale.evidence[0].citation.verified is False
+    assert stale.confidence == pytest.approx(fresh.confidence / 2, abs=0.001)
+
+    guide.unlink()  # a deleted file also fails verification
+    assert ask(docs_index, "what Python version does the install need").evidence[0].citation.verified is False
+
+
+def test_verify_citation_directly(docs: Path):
+    c = Citation(path="rollout.md", start_line=4, end_line=4)
+    good = "Users are hashed with SHA-256 so rollouts stay consistent."
+    assert verify_citation(docs, c, good) is True
+    assert verify_citation(docs, c, "Something that is not there.") is False
+    assert verify_citation(docs, Citation(path="rollout.md", start_line=3, end_line=99), good) is False
+    assert verify_citation(docs, Citation(path="nope.md", start_line=1, end_line=1), good) is False
+
+
+def test_python_source_answers_cite_code_lines(tmp_path: Path):
+    (tmp_path / "pricing.py").write_text(
+        "def compute_discount(price, rate):\n"
+        '    """Apply a percentage discount to a price."""\n'
+        "    return price * (1 - rate)\n")
+    idx = DocuGraphIndex()
+    idx.index_directory(tmp_path)
+    a = ask(idx, "how is the percentage discount applied")
+    assert a.evidence[0].citation.ref == "pricing.py:2-2"
+    assert a.evidence[0].citation.verified is True
+
+
+# ----------------------------------- REST API ----------------------------------
+@pytest_asyncio.fixture
+async def client(tmp_path: Path):
+    app = create_app(str(tmp_path / "api.db"))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            yield c
+
+
+async def test_api_query_before_indexing_is_a_conflict(client):
+    r = await client.post("/query", json={"query": "anything"})
+    assert r.status_code == 409
+    s = (await client.get("/stats")).json()
+    assert s["indexed"] is False and s["chunks"] == 0
+
+
+async def test_api_index_query_and_stats_flow(client, docs: Path):
+    r = await client.post("/index", json={"path": str(docs)})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["report"]["files_added"] == 2 and body["files"] == 2 and body["chunks"] >= 4
+
+    r = await client.post("/query", json={"query": "what Python version does the install need"})
+    assert r.status_code == 200
+    a = r.json()
+    assert a["answer"] == "The install step needs Python 3.11 or newer."
+    assert a["evidence"][0]["citation"] == {
+        "path": "guide.md", "start_line": 7, "end_line": 8, "verified": True, "ref": "guide.md:7-8"}
+    assert a["confidence_label"] == "high" and 0 < a["confidence"] <= 1
+    assert a["sources"][0]["citation"].startswith("guide.md:")
+
+    s = (await client.get("/stats")).json()
+    assert s["indexed"] is True and s["files"] == 2
+    assert s["root"] == docs.resolve().as_posix()
+    assert s["by_extension"] == {"md": s["chunks"]}
+
+
+async def test_api_incremental_reindex_reports_changes(client, docs: Path):
+    await client.post("/index", json={"path": str(docs)})
+    again = (await client.post("/index", json={"path": str(docs)})).json()["report"]
+    assert again["files_unchanged"] == 2 and again["chunks_added"] == 0
+
+    (docs / "rollout.md").write_text(ROLLOUT_MD.replace("consistent", "stable"))
+    r = (await client.post("/index", json={"path": str(docs)})).json()["report"]
+    assert (r["files_updated"], r["files_unchanged"]) == (1, 1)
+    assert (r["chunks_added"], r["chunks_removed"]) == (1, 1)
+
+    a = (await client.post("/query", json={"query": "rollouts stay stable"})).json()
+    assert a["evidence"][0]["text"].endswith("so rollouts stay stable.")
+    assert a["evidence"][0]["citation"]["verified"] is True
+
+
+async def test_api_unanswerable_query_returns_null_answer(client, docs: Path):
+    await client.post("/index", json={"path": str(docs)})
+    a = (await client.post("/query", json={"query": "xyzzy plugh"})).json()
+    assert a["answer"] is None and a["confidence"] == 0 and a["confidence_label"] == "none"
+
+
+async def test_api_validation_and_errors(client, docs: Path, tmp_path: Path):
+    await client.post("/index", json={"path": str(docs)})
+    for bad in [{"query": ""}, {"query": "   "}, {"query": "x", "top_k": 0},
+                {"query": "x", "max_sentences": 99}]:
+        assert (await client.post("/query", json=bad)).status_code == 422
+    assert (await client.post("/index", json={"path": str(tmp_path / "missing")})).status_code == 404
+    assert (await client.post("/index", json={"path": ""})).status_code == 422
+
+
+async def test_api_switching_root_requires_reset(client, docs: Path, tmp_path: Path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "n.md").write_text("# Notes\n\nThe zeppelin leaves at noon every day.\n")
+    await client.post("/index", json={"path": str(docs)})
+
+    r = await client.post("/index", json={"path": str(other)})
+    assert r.status_code == 409 and "reset" in r.json()["detail"]
+
+    r = await client.post("/index", json={"path": str(other), "reset": True})
+    assert r.status_code == 200 and r.json()["files"] == 1
+    a = (await client.post("/query", json={"query": "when does the zeppelin leave"})).json()
+    assert a["evidence"][0]["citation"]["ref"] == "n.md:3-3"
+    old = (await client.post("/query", json={"query": "SHA-256 hashed"})).json()
+    assert old["answer"] is None  # the previous corpus is gone
+
+
+async def test_api_allowed_root_is_enforced(tmp_path: Path, docs: Path):
+    app = create_app(str(tmp_path / "a.db"), allowed_root=str(docs))
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            assert (await c.post("/index", json={"path": str(tmp_path)})).status_code == 403
+            assert (await c.post("/index", json={"path": str(docs)})).status_code == 200
+
+
+async def test_index_survives_restart_and_remembers_its_root(docs: Path, tmp_path: Path):
+    db = str(tmp_path / "persist.db")
+    for first_run in (True, False):
+        app = create_app(db)
+        async with app.router.lifespan_context(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+                if first_run:
+                    await c.post("/index", json={"path": str(docs)})
+                else:  # new process, nothing re-indexed, query still works and verifies
+                    a = (await c.post("/query", json={"query": "install Python"})).json()
+                    assert a["evidence"][0]["citation"]["verified"] is True
