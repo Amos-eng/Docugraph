@@ -320,7 +320,7 @@ def test_editing_one_section_only_replaces_that_chunk(corpus: Path):
     assert not any("upgrade pip" in h.chunk.text for h in idx.search("upgrade pip"))
 
 
-def test_new_and_deleted_files_are_picked_up(corpus: Path)6:
+def test_new_and_deleted_files_are_picked_up(corpus: Path):
     idx = DocuGraphIndex()
     idx.index_directory(corpus)
     (corpus / "extra.md").write_text("# Extra\n\nThe zeppelin schedule is posted weekly.\n")

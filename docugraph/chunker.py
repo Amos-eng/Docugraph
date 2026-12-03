@@ -179,7 +179,7 @@ def chunk_markdown(lines: list[str], path: str, max_lines: int = DEFAULT_MAX_LIN
         end = headings[idx + 1][0] - 1 if idx + 1 < len(headings) else len(lines)
         has_body = any(lines[j - 1].strip() for j in range(line_no + 1, end + 1))
         if not has_body:
-            continue  # heading immediately followed by a sub-heading
+            continue  # heading immediately followed by a sub-headingbjbj
         chunks += _emit(lines, path, ChunkKind.MARKDOWN_SECTION, title,
                         [t for _, t in stack], line_no, end, max_lines)
     return chunks
@@ -195,7 +195,8 @@ def chunk_text(lines: list[str], path: str, max_lines: int = DEFAULT_MAX_LINES) 
         if line.strip():
             start = i if start is None else start
         elif start is not None:
-            paragraphs.append((start, i - 1))
+            paragraphs.append((start, i - 1
+                            ))
             start = None
     if start is not None:
         paragraphs.append((start, len(lines)))
