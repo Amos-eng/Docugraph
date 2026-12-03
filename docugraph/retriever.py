@@ -33,6 +33,7 @@ CANDIDATES = 50  # how many results each scorer contributes to fusion
 
 _CAMEL_RE = re.compile(r"([a-z0-9])([A-Z])")
 _WORD_RE = re.compile(r"[a-z0-9]+")
+_STOP_WORDS = ENGLISH_STOP_WORDS | {"does", "did", "doing"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files (
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS chunks (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_path ON chunks(path);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     title, headings, body, tokenize = 'porter unicode61'
 );
@@ -86,7 +88,23 @@ class SearchHit(BaseModel):
 def tokenize(text: str) -> list[str]:
     """Lowercase word tokens; splits snake_case and camelCase; drops stop words."""
     text = _CAMEL_RE.sub(r"\1 \2", text).lower()
-    return [t for t in _WORD_RE.findall(text) if t not in ENGLISH_STOP_WORDS and len(t) > 1]
+    return [t for t in _WORD_RE.findall(text) if t not in _STOP_WORDS and len(t) > 1]
+
+
+_SUFFIXES = ("ing", "edly", "ed", "es", "s", "ly")
+
+
+def stem(token: str) -> str:
+    """Very light suffix stripping so 'installing' and 'installs' both become 'install'."""
+    for suffix in _SUFFIXES:
+        if token.endswith(suffix) and len(token) - len(suffix) >= 4:
+            return token[: -len(suffix)]
+    return token
+
+
+def terms(text: str) -> list[str]:
+    """Stemmed content terms, used to match queries against individual sentences."""
+    return [stem(t) for t in tokenize(text)]
 
 
 def fts_query(query: str) -> str | None:
@@ -111,6 +129,10 @@ def _search_text(title: str, headings: str, body: str) -> str:
 # --------------------------------------------------------------------------- #
 # Index
 # --------------------------------------------------------------------------- #
+class RootMismatchError(ValueError):
+    """The index was built for a different root directory."""
+
+
 class DocuGraphIndex:
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self.db = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -121,6 +143,8 @@ class DocuGraphIndex:
         self._vectorizer: TfidfVectorizer | None = None
         self._matrix: Any = None
         self._ids: list[int] = []
+        self._stem_idf: dict[str, float] = {}
+        self._max_idf = 1.0
 
     def close(self) -> None:
         self.db.close()
@@ -128,11 +152,17 @@ class DocuGraphIndex:
     # ---- writing ---------------------------------------------------------- #
     def index_directory(self, root: str | Path) -> IndexReport:
         root = Path(root).resolve()
+        previous = self.root
+        if previous is not None and previous != root.as_posix():
+            raise RootMismatchError(
+                f"index was built for '{previous}'; call reset() to index '{root.as_posix()}'")
         report = IndexReport()
         stored = {r["path"]: r["sha256"] for r in self.db.execute("SELECT path, sha256 FROM files")}
         seen: set[str] = set()
 
         with self.db:  # one transaction: all or nothing
+            self.db.execute("INSERT INTO meta(key, value) VALUES('root', ?) "
+                            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (root.as_posix(),))
             for path in iter_files(root):
                 rel = path.relative_to(root).as_posix()
                 seen.add(rel)
@@ -150,6 +180,24 @@ class DocuGraphIndex:
         if report.files_added or report.files_updated or report.files_removed:
             self._vectorizer = None  # TF-IDF is rebuilt lazily on the next search
         return report
+
+    @property
+    def root(self) -> str | None:
+        """The directory this index was built from (POSIX path), or None if never indexed."""
+        row = self.db.execute("SELECT value FROM meta WHERE key='root'").fetchone()
+        return row["value"] if row else None
+
+    def reset(self) -> None:
+        """Delete everything so the index can be rebuilt from a different root."""
+        with self.db:
+            for table in ("chunks_fts", "chunks", "files", "meta"):
+                self.db.execute(f"DELETE FROM {table}")
+        self._vectorizer = None
+
+    def idf(self, term: str) -> float:
+        """Corpus IDF of a stemmed term; terms the corpus never saw get the maximum IDF."""
+        self._ensure_tfidf()
+        return self._stem_idf.get(term, self._max_idf)
 
     def _count_chunks(self, path: str) -> int:
         return int(self.db.execute("SELECT COUNT(*) FROM chunks WHERE path=?", (path,)).fetchone()[0])
@@ -232,6 +280,7 @@ class DocuGraphIndex:
             return
         rows = self.db.execute("SELECT id, title, heading_path, text FROM chunks ORDER BY id").fetchall()
         self._ids = [r["id"] for r in rows]
+        self._stem_idf, self._max_idf = {}, 1.0
         if not rows:
             self._vectorizer, self._matrix = TfidfVectorizer(), None
             return
@@ -243,6 +292,12 @@ class DocuGraphIndex:
             self._matrix = self._vectorizer.fit_transform(docs)
         except ValueError:  # every document is empty after tokenizing
             self._matrix = None
+            return
+        idf = self._vectorizer.idf_
+        for token, i in self._vectorizer.vocabulary_.items():
+            key = stem(token)
+            self._stem_idf[key] = max(self._stem_idf.get(key, 0.0), float(idf[i]))
+        self._max_idf = float(idf.max())
 
     def tfidf_search(self, query: str, limit: int = CANDIDATES) -> list[tuple[int, float]]:
         """TF-IDF cosine-similarity ranking (vectors are L2-normalised)."""
